@@ -9,6 +9,11 @@ import com.khm.group.center.datatype.agent.AgentGpuUsageInfo
 import com.khm.group.center.datatype.agent.AgentSystemInfo
 import com.khm.group.center.utils.program.Slf4jKt
 import com.khm.group.center.utils.program.Slf4jKt.Companion.logger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.springframework.beans.factory.annotation.Value
@@ -45,25 +50,25 @@ class NviNotifyAgentClient {
     @Value("\${realtime.agent-base-url}")
     private var agentBaseUrl: String = ""
 
-    fun getGpuCount(baseUrl: String): AgentGpuCount? =
+    suspend fun getGpuCount(baseUrl: String): AgentGpuCount? =
         getJson(joinUrl(baseUrl, "gpu_count"), AgentGpuCount::class.java)
 
-    fun getGpuUsageInfo(baseUrl: String, gpuIndex: Int): AgentGpuUsageInfo? =
+    suspend fun getGpuUsageInfo(baseUrl: String, gpuIndex: Int): AgentGpuUsageInfo? =
         getJson(
             joinUrl(baseUrl, "gpu_usage_info") + "?gpuIndex=$gpuIndex",
             AgentGpuUsageInfo::class.java
         )
 
-    fun getGpuTaskInfo(baseUrl: String, gpuIndex: Int): AgentGpuTaskInfoResponse? =
+    suspend fun getGpuTaskInfo(baseUrl: String, gpuIndex: Int): AgentGpuTaskInfoResponse? =
         getJson(
             joinUrl(baseUrl, "gpu_task_info") + "?gpuIndex=$gpuIndex",
             AgentGpuTaskInfoResponse::class.java
         )
 
-    fun getSystemInfo(baseUrl: String): AgentSystemInfo? =
+    suspend fun getSystemInfo(baseUrl: String): AgentSystemInfo? =
         getJson(joinUrl(baseUrl, "system_info"), AgentSystemInfo::class.java)
 
-    fun getDiskUsage(baseUrl: String): AgentDiskUsageResponse? =
+    suspend fun getDiskUsage(baseUrl: String): AgentDiskUsageResponse? =
         getJson(joinUrl(baseUrl, "disk_usage"), AgentDiskUsageResponse::class.java)
 
     /**
@@ -88,24 +93,42 @@ class NviNotifyAgentClient {
         return "$base/$p"
     }
 
-    private fun <T> getJson(url: String, clazz: Class<T>): T? {
+    private suspend fun <T> getJson(url: String, clazz: Class<T>): T? {
         return try {
             val request = Request.Builder().url(url).get().build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    logger.warn("Agent request failed: $url -> HTTP ${response.code}")
-                    return null
+            withContext(Dispatchers.IO) {
+                suspendCancellableCoroutine { continuation ->
+                    val call = client.newCall(request)
+                    // 超时会关闭正在读的连接。同步执行留在子协程中，直到响应关闭才退出。
+                    continuation.invokeOnCancellation { call.cancel() }
+                    if (continuation.isActive) {
+                        val result = try {
+                            Result.success(readJson(call, url, clazz))
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        continuation.resumeWith(result)
+                    }
                 }
-                val body = response.body.string()
-                if (body.isBlank()) {
-                    logger.warn("Agent request empty body: $url")
-                    return null
-                }
-                objectMapper.readValue(body, clazz)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger.warn("Agent request error: $url - ${e.message}")
             null
         }
+    }
+
+    private fun <T> readJson(call: Call, url: String, clazz: Class<T>): T? = call.execute().use { response ->
+        if (!response.isSuccessful) {
+            logger.warn("Agent request failed: $url -> HTTP ${response.code}")
+            return@use null
+        }
+        val body = response.body.string()
+        if (body.isBlank()) {
+            logger.warn("Agent request empty body: $url")
+            return@use null
+        }
+        objectMapper.readValue(body, clazz)
     }
 }

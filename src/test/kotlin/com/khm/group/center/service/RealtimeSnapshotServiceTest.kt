@@ -10,6 +10,9 @@ import com.khm.group.center.datatype.agent.AgentSystemInfo
 import com.khm.group.center.datatype.config.MachineConfig
 import com.khm.group.center.service.agent.NviNotifyAgentClient
 import com.khm.group.center.utils.time.DateTimeUtils
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -18,6 +21,12 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito
 import org.springframework.test.util.ReflectionTestUtils
+import java.net.InetSocketAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * RealtimeSnapshotService 的 pull-through-cache 行为单测。
@@ -38,7 +47,7 @@ class RealtimeSnapshotServiceTest {
     private val machineNameEng = "test"
 
     @BeforeEach
-    fun setUp() {
+    fun setUp(): Unit = runBlocking {
         val m = MachineConfig()
         m.name = "Test Machine"
         m.nameEng = machineNameEng
@@ -93,7 +102,7 @@ class RealtimeSnapshotServiceTest {
     }
 
     @Test
-    fun `first pull hits agent then second call within TTL hits cache`() {
+    fun `first pull hits agent then second call within TTL hits cache`(): Unit = runBlocking {
         val v1 = service.buildGpuView(machineNameEng)
         assertEquals("agent", v1.source)
         assertFalse(v1.stale)
@@ -162,7 +171,7 @@ class RealtimeSnapshotServiceTest {
     }
 
     @Test
-    fun `machine list does not trigger a pull`() {
+    fun `machine list does not trigger a pull`(): Unit = runBlocking {
         val list = service.buildMachineList()
         assertEquals(1, list.size)
         assertEquals(machineNameEng, list[0].serverNameEng)
@@ -222,7 +231,7 @@ class RealtimeSnapshotServiceTest {
     // ==================== 半挂 agent 不得被当成成功 ====================
 
     @Test
-    fun `only gpu_count succeeding is not treated as a successful pull`() {
+    fun `only gpu_count succeeding is not treated as a successful pull`(): Unit = runBlocking {
         // gpu_count 通、其余全挂：旧实现会判 anySuccess=true，
         // 输出一组 hasData=false 的空卡并标 source=agent / stale=false
         ReflectionTestUtils.setField(service, "cacheTtlSeconds", -1L)
@@ -240,7 +249,7 @@ class RealtimeSnapshotServiceTest {
     }
 
     @Test
-    fun `system info alone counts as a successful pull`() {
+    fun `system info alone counts as a successful pull`(): Unit = runBlocking {
         ReflectionTestUtils.setField(service, "cacheTtlSeconds", -1L)
 
         Mockito.`when`(agentClient.getGpuUsageInfo(Mockito.anyString(), Mockito.anyInt()))
@@ -260,7 +269,7 @@ class RealtimeSnapshotServiceTest {
     // ==================== gpuCount 放大防护 ====================
 
     @Test
-    fun `implausible gpu count from agent is clamped`() {
+    fun `implausible gpu count from agent is clamped`(): Unit = runBlocking {
         ReflectionTestUtils.setField(service, "maxGpuCount", 4)
         Mockito.`when`(agentClient.getGpuCount(Mockito.anyString()))
             .thenReturn(AgentGpuCount(result = 8000))
@@ -276,7 +285,7 @@ class RealtimeSnapshotServiceTest {
     // ==================== single-flight ====================
 
     @Test
-    fun `concurrent misses on same machine collapse into a single pull`() {
+    fun `concurrent misses on same machine collapse into a single pull`(): Unit = runBlocking {
         // 保持默认 TTL=5s（生产值），并让拉取变慢，使 8 个线程真正重叠。
         // 场景：一次拉取耗时超过 TTL 时，原本每个请求都会各自全量拉一遍；
         // 引入 per-key 锁 + 双检后，后来者拿到锁时缓存已新鲜，直接命中。
@@ -311,25 +320,7 @@ class RealtimeSnapshotServiceTest {
     // ==================== S4：总超时 + 并发闸门 ====================
 
     @Test
-    fun `slow agent is abandoned once the pull budget expires`() {
-        // 单个请求的超时约束不了整条链路：这里让 getGpuCount 睡 3 秒，
-        // 而总预算只有 1 秒，验证整体会被放弃而不是陪着一起等
-        ReflectionTestUtils.setField(service, "pullTimeoutSeconds", 1L)
-        Mockito.`when`(agentClient.getGpuCount(Mockito.anyString())).thenAnswer {
-            Thread.sleep(3000)
-            AgentGpuCount(result = 1)
-        }
-
-        val start = System.nanoTime()
-        val view = service.buildGpuView(machineNameEng)
-        val elapsedMs = (System.nanoTime() - start) / 1_000_000
-
-        assertEquals("none", view.source, "超出总预算后不应再返回数据")
-        assertTrue(elapsedMs < 2500, "应在预算附近返回，实际耗时 ${elapsedMs}ms")
-    }
-
-    @Test
-    fun `concurrent pull gate falls back to cache instead of queueing`() {
+    fun `concurrent pull gate falls back to cache instead of queueing`(): Unit = runBlocking {
         ReflectionTestUtils.setField(service, "cacheTtlSeconds", -1L)
 
         // 预先占满所有名额，模拟其它机器正在拉取
@@ -347,17 +338,71 @@ class RealtimeSnapshotServiceTest {
     }
 
     @Test
-    fun `pull gate is released even when the pull times out`() {
-        ReflectionTestUtils.setField(service, "pullTimeoutSeconds", 1L)
-        Mockito.`when`(agentClient.getGpuCount(Mockito.anyString())).thenAnswer {
-            Thread.sleep(3000)
-            AgentGpuCount(result = 1)
+    fun `repeated timeouts cancel in flight agent calls and allow a later pull`() {
+        val slow = AtomicBoolean(true)
+        val usageRequests = AtomicInteger()
+        val taskRequests = AtomicInteger()
+        val releaseResponse = CountDownLatch(1)
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/") { exchange ->
+            exchange.use {
+                val path = exchange.requestURI.path
+                if (path == "/gpu_usage_info") {
+                    usageRequests.incrementAndGet()
+                    if (slow.get()) {
+                        // Send headers and one byte, then stall the response body past the pull budget.
+                        exchange.sendResponseHeaders(200, 1024)
+                        exchange.responseBody.write('{'.code)
+                        exchange.responseBody.flush()
+                        releaseResponse.await(20, TimeUnit.SECONDS)
+                        return@createContext
+                    }
+                }
+                if (path == "/gpu_task_info") taskRequests.incrementAndGet()
+                val body = when (path) {
+                    "/gpu_count" -> """{"result":2}"""
+                    "/gpu_usage_info" -> """{"gpuName":"RTX TEST"}"""
+                    else -> "{}"
+                }.toByteArray()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.write(body)
+            }
         }
+        server.start()
+        try {
+            MachineConfig.machineList[0].apiUrl = "http://127.0.0.1:${server.address.port}"
+            val realClient = NviNotifyAgentClient()
+            val httpClient = ReflectionTestUtils.getField(realClient, "client") as OkHttpClient
+            ReflectionTestUtils.setField(service, "agentClient", realClient)
+            ReflectionTestUtils.setField(service, "pullTimeoutSeconds", 1L)
+            ReflectionTestUtils.setField(service, "pullFailureCooldownSeconds", 0L)
 
-        service.buildGpuView(machineNameEng)
+            repeat(4) { round ->
+                val start = System.nanoTime()
+                val view = service.buildGpuView(machineNameEng)
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
 
-        val gate = ReflectionTestUtils.getField(service, "pullGate") as java.util.concurrent.Semaphore
-        assertEquals(4, gate.availablePermits(), "超时的拉取也必须归还名额，否则闸门会永久卡死")
+                assertEquals("none", view.source)
+                assertTrue(elapsed < 3500, "round $round took $elapsed ms instead of returning near the 1s budget")
+                assertEquals((round + 1) * 2, usageRequests.get(), "both per-GPU calls must reach the agent")
+                assertEquals(0, taskRequests.get(), "cancelled pulls must not request GPU tasks")
+                assertEquals(0, httpClient.dispatcher.runningCallsCount(), "round $round left an HTTP call running")
+                assertEquals(0, httpClient.dispatcher.queuedCallsCount(), "round $round left a queued HTTP call")
+            }
+
+            slow.set(false)
+            releaseResponse.countDown()
+            val recovered = service.buildGpuView(machineNameEng)
+            assertEquals("agent", recovered.source)
+            assertEquals(2, recovered.snapshot.count { it.hasData })
+            assertEquals(2, taskRequests.get())
+        } finally {
+            releaseResponse.countDown()
+            server.stop(0)
+            executor.shutdownNow()
+        }
     }
 
     /**
@@ -384,7 +429,7 @@ class RealtimeSnapshotServiceTest {
     }
 
     @Test
-    fun `cooldown expires and lets the next request retry`() {
+    fun `cooldown expires and lets the next request retry`(): Unit = runBlocking {
         ReflectionTestUtils.setField(service, "cacheTtlSeconds", -1L)
         ReflectionTestUtils.setField(service, "pullFailureCooldownSeconds", 30L)
         agentUp = false

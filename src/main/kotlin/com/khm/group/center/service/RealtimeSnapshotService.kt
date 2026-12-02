@@ -19,13 +19,12 @@ import com.khm.group.center.utils.program.Slf4jKt.Companion.logger
 import com.khm.group.center.utils.format.CommandLineSanitizer
 import com.khm.group.center.utils.time.DateTimeUtils
 import jakarta.annotation.PostConstruct
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
@@ -281,7 +280,7 @@ class RealtimeSnapshotService {
                     return PullOutcome(machine, latest!!, "cache", null)
                 }
 
-                val fresh = withPullTimeout { pullMachine(machine) }
+                val fresh = pullWithinBudget(machine)
                 if (fresh != null) {
                     lastPullFailures.remove(key)
                     // 并发写回时只接受更新的快照，避免慢请求用旧数据覆盖快请求的结果
@@ -328,32 +327,13 @@ class RealtimeSnapshotService {
         }
     }
 
-    /**
-     * 在总预算内执行一次拉取，超时即放弃本轮。
-     *
-     * 关键点：把拉取丢到 [Dispatchers.IO] 独立执行，本线程只「等到预算耗尽为止」，
-     * 而不是等拉取本身完成。原先用 `withTimeout { pullMachine() }` 是无效的——
-     * [pullMachine] 内部是 OkHttp 阻塞调用，不存在能响应协程取消的挂起点，
-     * 超时信号要等下一个挂起点才被检查，而那时线程早已陪着等完了。
-     *
-     * 因此预算只约束「调用方等多久」，而非「工作跑多久」：到点立即返回、
-     * 释放调用方线程，这正是要达到的效果。被放弃的工作仍在后台跑完，
-     * 由 OkHttp 自身的 callTimeout 收尾，不会无限悬挂。
-     */
-    private fun <T> withPullTimeout(block: suspend CoroutineScope.() -> T): T? {
-        val budgetMillis = TimeUnit.SECONDS.toMillis(pullTimeoutSeconds)
-        // 独立作用域很关键：若用 runBlocking 自身的 scope 启 async，那个 deferred 就是
-        // runBlocking 的子协程，而 runBlocking 必须等所有子协程结束才返回——
-        // 于是超时虽然准点返回了 null，调用方线程仍会陪着等到活干完，等于没超时。
-        // 放到独立作用域里，被放弃的工作就在后台自行收尾，不再占用调用方线程。
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        return runBlocking {
-            val deferred = scope.async { block() }
-            val result = withTimeoutOrNull(budgetMillis) { deferred.await() }
-            if (result == null && !deferred.isCompleted) {
-                logger.warn("Realtime pull exceeded budget of {}s, abandoning this round", pullTimeoutSeconds)
-            }
-            result
+    // 只在同步入口等待。整轮超时会取消子请求，并在它们退出后才归还并发名额。
+    private fun pullWithinBudget(machine: MachineConfig): MachinePullResult? = runBlocking {
+        try {
+            withTimeout(TimeUnit.SECONDS.toMillis(pullTimeoutSeconds)) { pullMachine(machine) }
+        } catch (_: TimeoutCancellationException) {
+            logger.warn("Realtime pull exceeded budget of {}s: {}", pullTimeoutSeconds, machine.nameEng)
+            null
         }
     }
 
@@ -365,7 +345,7 @@ class RealtimeSnapshotService {
     /**
      * 从 agent 完整拉取一台机器（GPU 并行拉取）。全部子请求失败时返回 null。
      */
-    private fun pullMachine(machine: MachineConfig): MachinePullResult? {
+    private suspend fun pullMachine(machine: MachineConfig): MachinePullResult? {
         val apiUrl = machine.apiUrl
 
         val gpuCountResp = agentClient.getGpuCount(apiUrl)
@@ -380,18 +360,14 @@ class RealtimeSnapshotService {
             reportedGpuCount
         }
 
-        val gpus: List<GpuSnapshot> = if (gpuCount > 0) {
-            runBlocking {
-                (0 until gpuCount).map { idx ->
-                    async(Dispatchers.IO) {
-                        val usage = agentClient.getGpuUsageInfo(apiUrl, idx)
-                        val tasks = agentClient.getGpuTaskInfo(apiUrl, idx)
-                        toGpuSnapshot(idx, usage, tasks)
-                    }
-                }.awaitAll()
-            }
-        } else {
-            listOf()
+        val gpus = coroutineScope {
+            (0 until gpuCount).map { idx ->
+                async {
+                    val usage = agentClient.getGpuUsageInfo(apiUrl, idx)
+                    val tasks = agentClient.getGpuTaskInfo(apiUrl, idx)
+                    toGpuSnapshot(idx, usage, tasks)
+                }
+            }.awaitAll()
         }
 
         val diskResp = agentClient.getDiskUsage(apiUrl)
